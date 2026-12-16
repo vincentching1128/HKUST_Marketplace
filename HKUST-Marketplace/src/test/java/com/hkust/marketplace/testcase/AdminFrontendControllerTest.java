@@ -708,7 +708,7 @@ public class AdminFrontendControllerTest {
                 durationField.setText("5");
                 meetupCombo.setValue("Library");
 
-                expectAlertAndClickOk("Listing created. Status: Pending Review.");
+                expectAlertAndClickOk("Listing created. Status: Live.");
                 submitBtn.fire();
 
                 // Navigates back to All Listings showing the new item
@@ -721,7 +721,7 @@ public class AdminFrontendControllerTest {
          * Test Case: TC-UI-LST-02
          * Content: Clicking Edit opens pre-filled form with read-only seller label and photo previews
          *          (exercising refreshPhotoPreviews, per-photo Remove, and Clear Photos), confirms save,
-         *          updates DB to PENDING_REVIEW, and navigates back to All Listings.
+         *          keeps the listing live, and navigates back to All Listings.
          */
         @Test
         @DisplayName("TC-UI-LST-02: Edit Listing pre-fills data/photos, handles photo removal, and saves changes")
@@ -762,8 +762,8 @@ public class AdminFrontendControllerTest {
                 // Save changes -> confirm dialog -> success alert
                 nameField.setText(newTitle);
                 priceField.setText("450");
-                expectDialogMatching(p -> containsText(p, "The listing will return to Pending Review."), AdminFrontendControllerTest.this::clickOk);
-                expectAlertAndClickOk("Listing updated. Status: Pending Review.");
+                expectDialogMatching(p -> containsText(p, "Changes take effect immediately."), AdminFrontendControllerTest.this::clickOk);
+                expectAlertAndClickOk("Listing updated.");
                 findButtonByText(contentPane, "Save Changes").fire();
 
                 assertNotNull(findCardContainingText(contentPane, newTitle));
@@ -771,7 +771,7 @@ public class AdminFrontendControllerTest {
 
             Listing updated = listingRepository.findByIdAndSeller(listing.getId(), testSeller.getUsername());
             assertEquals(newTitle, updated.getTitle());
-            assertEquals(ListingStatus.PENDING_REVIEW, updated.getStatus());
+            assertEquals(ListingStatus.LIVE, updated.getStatus());
             assertEquals(0, updated.getPhotos().size());
             assertTrue(unexpectedAlerts.isEmpty(), "Unexpected alerts: " + unexpectedAlerts);
         }
@@ -1232,7 +1232,7 @@ public class AdminFrontendControllerTest {
 
                 TextField nameField = findFirstExact(contentPane, TextField.class);
                 PasswordField passField = findFirstExact(contentPane, PasswordField.class);
-                Button saveBtn = findButtonByText(contentPane, "Save");
+                Button saveBtn = findButtonByText(contentPane, "Save Changes");
                 assertEquals(testAdmin.getFullName(), nameField.getText());
 
                 // 1. Blank Full Name
@@ -1248,12 +1248,17 @@ public class AdminFrontendControllerTest {
                 // 3. Weak password
                 nameField.setText("Renamed UI Admin");
                 passField.setText("weak");
+                expectAlertAndClickOk("Passwords do not match.");
+                saveBtn.fire();
+                TextField confirm = findTextFieldByPrompt(contentPane, "Confirm new password");
+                confirm.setText("weak");
                 expectAlertAndClickOk("Password must be at least 8 characters.");
                 saveBtn.fire();
 
                 // 4. Valid Full Name + strong password
                 nameField.setText("Renamed UI Admin");
                 passField.setText("StrongAdmin2026");
+                confirm.setText(passField.getText());
                 expectAlertAndClickOk("Profile updated.");
                 saveBtn.fire();
 
@@ -1490,7 +1495,7 @@ public class AdminFrontendControllerTest {
                 findButtonByText(contentPane, "Create Listing").fire();
                 findComboBoxByPrompt(contentPane, "Listing type *").setValue("Sell");
                 fillListingForm(contentPane, sellTitle, "12.34", null);
-                expectAlertAndClickOk("Listing created. Status: Pending Review.");
+                expectAlertAndClickOk("Listing created. Status: Live.");
                 findButtonByText(contentPane, "Create Listing").fire();
                 Listing sell = listingByTitle(sellTitle);
                 assertEquals(12.34, sell.getPrice(), 0.001);
@@ -1516,7 +1521,7 @@ public class AdminFrontendControllerTest {
                 expectAlertAndClickOk("Enter a positive whole number for lending duration.");
                 findButtonByText(contentPane, "Create Listing").fire();
                 findTextFieldByPrompt(contentPane, "Duration").setText("5");
-                expectAlertAndClickOk("Listing created. Status: Pending Review.");
+                expectAlertAndClickOk("Listing created. Status: Live.");
                 findButtonByText(contentPane, "Create Listing").fire();
 
                 Listing lend = listingByTitle(lendTitle);
@@ -1529,7 +1534,7 @@ public class AdminFrontendControllerTest {
                 typeCombo.setValue("Give Away");
                 assertTrue(priceField.isDisabled());
                 assertTrue(findTextFieldByPrompt(contentPane, "Duration").isDisabled());
-                expectAlertAndClickOk("Listing created. Status: Pending Review.");
+                expectAlertAndClickOk("Listing created. Status: Live.");
                 findButtonByText(contentPane, "Create Listing").fire();
 
                 Listing giveaway = listingByTitle(giveawayTitle);
@@ -1570,20 +1575,19 @@ public class AdminFrontendControllerTest {
 
                 findButtonByText(findCardContainingText(contentPane, cancelTitle), "Edit").fire();
                 findTextFieldByPrompt(contentPane, "Item name *").setText(prefix + "ShouldNotSave");
-                expectDialogMatching(p -> containsText(p, "The listing will return to Pending Review."),
+                expectDialogMatching(p -> containsText(p, "Changes take effect immediately."),
                         AdminFrontendControllerTest.this::clickCancel);
                 findButtonByText(contentPane, "Save Changes").fire();
                 assertEquals(cancelTitle, listingById(cancelListing.getId()).getTitle());
                 findButtonByText(contentPane, "Cancel").fire();
 
                 findButtonByText(findCardContainingText(contentPane, acceptedTitle), "Edit").fire();
-                findTextFieldByPrompt(contentPane, "Item name *").setText(prefix + "ShouldNotSaveAccepted");
-                expectDialogMatching(p -> containsText(p, "The listing will return to Pending Review."),
+                findTextFieldByPrompt(contentPane, "Item name *").setText(prefix + "EditedAccepted");
+                expectDialogMatching(p -> containsText(p, "Changes take effect immediately."),
                         AdminFrontendControllerTest.this::clickOk);
-                expectAlertAndClickOk("accepted deal");
+                expectAlertAndClickOk("Listing updated.");
                 findButtonByText(contentPane, "Save Changes").fire();
-                assertEquals(acceptedTitle, listingById(acceptedListing.getId()).getTitle());
-                findButtonByText(contentPane, "Cancel").fire();
+                assertEquals(prefix + "EditedAccepted", listingById(acceptedListing.getId()).getTitle());
 
                 Parent removeRow = findCardContainingText(contentPane, removeTitle);
                 expectDialogMatching(p -> containsText(p, "marked as REMOVED"),
@@ -1804,14 +1808,16 @@ public class AdminFrontendControllerTest {
 
                 name.setText("Partial Profile Name");
                 pass.setText("weak");
+                findTextFieldByPrompt(contentPane, "Confirm new password").setText("weak");
                 expectAlertAndClickOk("Password must be at least 8 characters.");
-                findButtonByText(contentPane, "Save").fire();
+                findButtonByText(contentPane, "Save Changes").fire();
                 assertEquals("Admin: " + testAdmin.getFullName(), welcome.getText());
 
                 name.setText("Renamed Admin Edge");
                 pass.clear();
+                findTextFieldByPrompt(contentPane, "Confirm new password").clear();
                 expectAlertAndClickOk("Profile updated.");
-                findButtonByText(contentPane, "Save").fire();
+                findButtonByText(contentPane, "Save Changes").fire();
                 assertEquals("Admin: Renamed Admin Edge", welcome.getText());
             });
 
@@ -2199,8 +2205,8 @@ public class AdminFrontendControllerTest {
 
     private static TextField findTextFieldByPrompt(Node root, String prompt) {
         List<Node> matches = new ArrayList<>();
-        collectNodes(root, n -> n.getClass() == TextField.class
-                && prompt.equals(((TextField) n).getPromptText()), matches,
+        collectNodes(root, n -> n instanceof TextField field
+                && prompt.equals(field.getPromptText()), matches,
                 Collections.newSetFromMap(new IdentityHashMap<>()));
         if (matches.isEmpty()) {
             throw new AssertionError("TextField not found with prompt: '" + prompt + "'");

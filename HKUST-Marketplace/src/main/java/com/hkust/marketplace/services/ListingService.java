@@ -21,8 +21,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.Map;
 import java.util.stream.Collectors;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * Listing lifecycle service for sellers and administrators, backed by MySQL.
@@ -32,7 +30,6 @@ import java.util.logging.Logger;
  * related notifications inside caller transactions where required.
  */
 public class ListingService {
-    private static final Logger LOGGER = Logger.getLogger(ListingService.class.getName());
     private static final int NOTIFICATION_REASON_LIMIT = 500;
 
     private final UserRepository userRepository;
@@ -196,18 +193,10 @@ public class ListingService {
      *
      * <p>The admin account must be active in the database, the listing must pass the
      * normal validation, and the target seller must be an active seller. The listing is
-     * owned by the seller and starts in Pending Review; all active admins except the
-     * acting admin are then notified.
-     *
-     * @param admin the acting administrator; its stored role and active flag are checked
-     * @param sellerUsername the username of the seller who will own the listing
-     * @param listing the listing values to create
-     * @throws IllegalArgumentException if the admin is not an active admin, the listing is
-     *     invalid, or the seller is missing or not an active seller
-     * @throws SQLException if the listing insert or the subsequent admin notifications fail
+     * owned by the seller and goes live immediately.
      */
     public void createListingAsAdmin(User admin, String sellerUsername, Listing listing) throws SQLException {
-        User currentAdmin = requireActiveAdmin(admin);
+        requireActiveAdmin(admin);
         validateListing(listing);
         User seller = sellerUsername == null || sellerUsername.isBlank()
                 ? null : userRepository.findByUsername(sellerUsername);
@@ -218,37 +207,15 @@ public class ListingService {
         listing.setId(UUID.randomUUID().toString());
         listing.setSellerUsername(seller.getUsername());
         listing.setSellerFullName(seller.getFullName());
-        listing.setStatus(ListingStatus.PENDING_REVIEW);
+        listing.setStatus(ListingStatus.LIVE);
         listing.setPostedAt(LocalDateTime.now());
-        listing.setReviewedAt(null);
+        listing.setReviewedAt(listing.getPostedAt());
         listing.setRejectionReason(null);
         listing.setViewCount(0);
         listingRepository.create(listing);
-        notifyAdminsOfPendingListing(listing.getTitle(), seller.getUsername(), currentAdmin.getUsername(),
-                "Listing Created by Admin");
     }
 
-    /**
-     * Edits any listing's content as an administrator and returns it to Pending Review.
-     *
-     * <p>The acting admin must be active. Inside one transaction the owned listing is
-     * locked and re-checked against the supplied seller, and all open proposals are
-     * loaded. An accepted deal blocks the edit; every non-accepted open proposal is
-     * cancelled with an optimistic-version check and its buyer is notified. The content is
-     * then updated, the listing status becomes Pending Review with its previous review
-     * result cleared, and the seller is notified using the pre-edit title. Any failure
-     * rolls the whole transaction back.
-     *
-     * @param admin the acting administrator
-     * @param sellerUsername the seller who must own the listing
-     * @param id the listing identifier
-     * @param changes the replacement content and photo set
-     * @throws IllegalArgumentException if the admin is not active, an identifier is
-     *     missing, the listing is missing or owned by another seller, an accepted deal
-     *     exists, or a proposal changed concurrently
-     * @throws SQLException if any database read or write fails; the transaction is
-     *     rolled back
-     */
+    /** Publish admin edits immediately, preserving deal status and cancelling only unconfirmed offers. */
     public void updateListingAsAdmin(User admin, String sellerUsername, String id, Listing changes) throws SQLException {
         requireActiveAdmin(admin);
         if (id == null || id.isBlank()) throw new IllegalArgumentException("A listing ID is required.");
@@ -264,12 +231,14 @@ public class ListingService {
                 if (existing == null) {
                     throw new IllegalArgumentException("Listing not found or no longer owned by this seller.");
                 }
-                //locks/loads the open proposals; an accepted deal blocks the edit (seller rule)
-                List<Deal> affectedDeals = deals.findAffectedDeals(conn, id);
-                requireNoAcceptedDeals(affectedDeals);
-                //mirror the seller edit: cancel open proposals and tell each buyer
+                List<Deal> affectedDeals = deals.findAdminAffectedDeals(conn, id);
+                Set<String> confirmedBuyers = new java.util.LinkedHashSet<>();
                 LocalDateTime now = LocalDateTime.now();
                 for (Deal deal : affectedDeals) {
+                    if (deal.getStatus() != DealStatus.PENDING && deal.getStatus() != DealStatus.COUNTERED) {
+                        confirmedBuyers.add(deal.getBuyerUsername());
+                        continue;
+                    }
                     if (!deals.updateStatus(conn, deal.getId(), deal.getStatus(), deal.getRowVersion(),
                             DealStatus.CANCELLED, now)) {
                         throw new IllegalArgumentException("A proposal changed. Reload and try again.");
@@ -279,12 +248,17 @@ public class ListingService {
                             "An administrator edited listing '" + existing.getTitle()
                                     + "'. Your proposal was cancelled.", "Listing"));
                 }
+                for (String buyer : confirmedBuyers) {
+                    notificationRepository.create(conn, new Notification(buyer, "Listing Changed",
+                            "An administrator edited listing '" + existing.getTitle() + "'. Your deal is unchanged.",
+                            "Listing"));
+                }
                 if (!listingRepository.updateAsAdmin(conn, id, changes)) {
                     throw new IllegalArgumentException("Listing not found.");
                 }
                 //same pattern as the buyer offer flow: notify inside the same transaction.
                 //Use the title the seller/buyer knew before the edit, so the item is identifiable.
-                notifyListingEditedbyAdmin(conn, sellerUsername, existing.getTitle());
+                notifyListingEditedByAdmin(conn, sellerUsername, existing.getTitle());
                 conn.commit();
             } catch (SQLException | RuntimeException failure) {
                 try { conn.rollback(); } catch (SQLException rollbackFailure) { failure.addSuppressed(rollbackFailure); }
@@ -297,9 +271,8 @@ public class ListingService {
      * Soft-removes a listing as an administrator and notifies the affected users.
      *
      * <p>The stored account must have the admin role; the active flag is not re-checked on
-     * this path. A non-blank reason is mandatory and is stored on the listing. After the
-     * status becomes Removed, the seller and each distinct buyer with an open proposal are
-     * notified best-effort: notification failures are logged and do not fail the removal.
+     * this path. A non-blank reason is mandatory and is stored on the listing. Removal and
+     * notifications to the seller and affected buyers commit together.
      *
      * @param admin the acting administrator
      * @param listingId the listing to remove
@@ -326,58 +299,42 @@ public class ListingService {
         if (sellerUsername == null || sellerUsername.isBlank()) {
             throw new IllegalArgumentException("A seller username is required.");
         }
-        //read the listing and its open proposals before the status change so the
-        //notifications can name the item and reach every affected buyer
-        Listing listing = listingRepository.findByIdAndSeller(listingId, sellerUsername);
-        List<Deal> affectedDeals = deals.findAffectedDeals(listingId);
-        boolean removed = listingRepository.removeListing(listingId, sellerUsername, reason);
-        if (!removed) {
-            return false;
-        }
-        String title = listing == null ? "the listing" : "'" + listing.getTitle() + "'";
-        notifyListingRemoved(sellerUsername, title, shortened(reason), affectedDeals);
-        return true;
-    }
-
-    /**
-     * Notifies the seller and every buyer with an open proposal (PENDING, COUNTERED or
-     * ACCEPTED) on the removed listing. Best-effort: the listing is already removed, so a
-     * notification failure is logged instead of failing the takedown.
-     */
-    private void notifyListingRemoved(String sellerUsername, String title, String reason,
-                                      List<Deal> affectedDeals) {
-        sendNotification(sellerUsername, "Listing Removed",
-                "Your listing " + title + " was removed by an administrator. Reason: " + reason);
-        Set<String> buyers = new java.util.LinkedHashSet<>();
-        for (Deal deal : affectedDeals) {
-            String buyer = deal.getBuyerUsername();
-            if (buyer != null && !buyer.isBlank() && !buyer.equalsIgnoreCase(sellerUsername)) {
-                buyers.add(buyer);
+        try (Connection conn = connections.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                Listing listing = listingRepository.findByIdAndSellerForUpdate(conn, listingId, sellerUsername);
+                if (listing == null) {
+                    conn.rollback();
+                    return false;
+                }
+                Set<String> recipients = new java.util.LinkedHashSet<>();
+                recipients.add(listing.getSellerUsername());
+                for (Deal deal : deals.findAdminAffectedDeals(conn, listingId)) {
+                    recipients.add(deal.getBuyerUsername());
+                }
+                if (!listingRepository.removeListing(conn, listingId, sellerUsername, reason)) {
+                    conn.rollback();
+                    return false;
+                }
+                String message = "Listing '" + listing.getTitle() + "' was removed by an administrator. Reason: "
+                        + shortened(reason);
+                for (String recipient : recipients) {
+                    notificationRepository.create(conn, new Notification(recipient, "Listing Removed", message, "Listing"));
+                }
+                conn.commit();
+                return true;
+            } catch (SQLException | RuntimeException failure) {
+                try { conn.rollback(); } catch (SQLException rollbackFailure) { failure.addSuppressed(rollbackFailure); }
+                throw failure;
             }
         }
-        for (String buyer : buyers) {
-            sendNotification(buyer, "Listing Removed",
-                    "The listing " + title + " you made an offer on was removed by an administrator."
-                            + " Reason: " + reason);
-        }
-    }
-    private void notifyListingEditedbyAdmin(Connection conn, String sellerUsername, String oldListingTitle)
-            throws SQLException {
-        notificationRepository.create(conn, new Notification(sellerUsername, "Listing Edited",
-                "Your listing '" + oldListingTitle + "' was edited by an administrator and is awaiting review.",
-                "Listing"));
     }
 
-    /** Persists one listing-related notification; notification failures never block an action. */
-    private void sendNotification(String username, String title, String message) {
-        if (username == null || username.isBlank()) return;
-        try {
-            notificationRepository.create(new Notification(username, title, message, "Listing"));
-        } catch (SQLException ex) {
-            LOGGER.log(Level.WARNING, "Failed to create listing notification for " + username, ex);
-        } catch (IllegalArgumentException invalid) {
-            LOGGER.log(Level.WARNING, "Invalid listing notification for " + username, invalid);
-        }
+    private void notifyListingEditedByAdmin(Connection conn, String sellerUsername, String oldListingTitle)
+            throws SQLException {
+        notificationRepository.create(conn, new Notification(sellerUsername, "Listing Edited",
+                "Your listing '" + oldListingTitle + "' was edited by an administrator.",
+                "Listing"));
     }
 
     private static String shortened(String reason) {
@@ -630,7 +587,7 @@ public class ListingService {
     public void checkCanChange(Listing listing) {
         if (!Set.of(ListingStatus.PENDING_REVIEW, ListingStatus.LIVE, ListingStatus.REJECTED)
                 .contains(listing.getStatus())) {
-            throw new IllegalArgumentException("Reserved, completed, or removed listings cannot be edited or deleted.");
+            throw new IllegalArgumentException("Sellers can only change live, pending review, or rejected listings.");
         }
     }
 

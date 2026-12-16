@@ -586,12 +586,16 @@ public class SellerFrontendControllerTest extends SellerTestFixture {
                 find(root(), TextArea.class, area -> true).setText(prefix + "Updated bio");
                 ComboBox<?> meetup = find(root(), ComboBox.class, box -> box.getItems().contains("Library"));
                 select(meetup, "Library");
-                var password = input("New password (optional)");
+                var password = input("New password (leave blank to keep)");
                 password.setText("weak");
+                alert("Passwords do not match", ButtonType.OK);
+                click("Save Changes");
+                input("Confirm new password").setText("weak");
                 alert("at least 8", ButtonType.OK);
                 click("Save Changes");
                 assertEquals(originalName, SessionManager.getCurrentUser().getFullName());
                 password.clear();
+                input("Confirm new password").clear();
                 alert("profile saved", ButtonType.OK);
                 click("Save Changes");
                 assertTrue(shows("Hello, New Seller Name"));
