@@ -134,18 +134,6 @@ public class ListingService {
         return current;
     }
 
-    //check the stored role rather than trusting the account details held by the screen
-    private User requireAdmin(User user) throws SQLException {
-        if (user == null || user.getUsername() == null || user.getUsername().isBlank()) {
-            throw new IllegalArgumentException("An admin account is required.");
-        }
-        User current = userRepository.findByUsername(user.getUsername());
-        if (current == null || current.getRole() != UserRole.ADMIN) {
-            throw new IllegalArgumentException("An admin account is required.");
-        }
-        return current;
-    }
-
     //Create and Edit also require the stored admin account to be active
     private User requireActiveAdmin(User user) throws SQLException {
         User current = user == null || user.getUsername() == null
@@ -268,59 +256,68 @@ public class ListingService {
     }
 
     /**
-     * Soft-removes a listing as an administrator and notifies the affected users.
+     * Soft-removes a listing as an administrator in one atomic transaction.
      *
-     * <p>The stored account must have the admin role; the active flag is not re-checked on
-     * this path. A non-blank reason is mandatory and is stored on the listing. Removal and
-     * notifications to the seller and affected buyers commit together.
+     * <p>The acting account must be an active admin, and the reason and identifiers must be
+     * non-blank. Inside one transaction the owned listing is locked; when no matching
+     * non-removed listing exists the transaction rolls back and this method returns
+     * {@code false}. Unconfirmed proposals are cancelled with an optimistic-version check. Confirmed
+     * deals and their history are untouched. The listing is then marked Removed with the
+     * trimmed reason. The seller and each distinct affected buyer receive a
+     * {@code "Listing Removed"} notification inside the same transaction, so deal
+     * cancellation, removal, and notifications commit or roll back together.
      *
-     * @param admin the acting administrator
+     * @param admin the acting administrator; its stored role and active flag are checked
      * @param listingId the listing to remove
      * @param sellerUsername the seller who must own the listing
-     * @param reason the removal reason shown to the users; it may be shortened for the
-     *     notification
+     * @param reason the removal reason shown to the users; it is trimmed before storage and
+     *     may be shortened for the notification
      * @return {@code true} when an existing, not-yet-removed listing was marked Removed;
      *     {@code false} when no matching listing exists or it was already removed
-     * @throws IllegalArgumentException if the account is not an admin, the reason is
-     *     blank, or an identifier is missing
-     * @throws SQLException if the listing lookup, the removal, or the pre-removal deal
-     *     query fails
+     * @throws IllegalArgumentException if the account is not an active admin, the reason or
+     *     an identifier is blank, or an open proposal changed concurrently
+     * @throws SQLException if any database read or write fails; the transaction is
+     *     rolled back
      */
     public boolean removeListingAsAdmin(User admin, String listingId, String sellerUsername,
                                        String reason) throws SQLException {
-        requireAdmin(admin);
-        if (reason == null || reason.isBlank()){
+        requireActiveAdmin(admin);
+        if (reason == null || reason.isBlank()) {
             throw new IllegalArgumentException("Removal reason cannot be blank !");
         }
-
         if (listingId == null || listingId.isBlank()) {
             throw new IllegalArgumentException("A listing ID is required.");
         }
         if (sellerUsername == null || sellerUsername.isBlank()) {
             throw new IllegalArgumentException("A seller username is required.");
         }
+        String removalReason = reason.trim();
         try (Connection conn = connections.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                Listing listing = listingRepository.findByIdAndSellerForUpdate(conn, listingId, sellerUsername);
-                if (listing == null) {
+                Listing existing = listingRepository.findByIdAndSellerForUpdate(
+                        conn, listingId, sellerUsername);
+                if (existing == null) {
                     conn.rollback();
                     return false;
                 }
-                Set<String> recipients = new java.util.LinkedHashSet<>();
-                recipients.add(listing.getSellerUsername());
-                for (Deal deal : deals.findAdminAffectedDeals(conn, listingId)) {
-                    recipients.add(deal.getBuyerUsername());
+                List<Deal> affectedDeals = deals.findAdminAffectedDeals(conn, listingId);
+                LocalDateTime now = LocalDateTime.now();
+                for (Deal deal : affectedDeals) {
+                    if (deal.getStatus() != DealStatus.PENDING && deal.getStatus() != DealStatus.COUNTERED) {
+                        continue;
+                    }
+                    if (!deals.updateStatus(conn, deal.getId(), deal.getStatus(),
+                            deal.getRowVersion(), DealStatus.CANCELLED, now)) {
+                        throw new IllegalArgumentException("A proposal changed. Reload and try again.");
+                    }
                 }
-                if (!listingRepository.removeListing(conn, listingId, sellerUsername, reason)) {
+                if (!listingRepository.removeListing(conn, listingId, sellerUsername, removalReason)) {
                     conn.rollback();
                     return false;
                 }
-                String message = "Listing '" + listing.getTitle() + "' was removed by an administrator. Reason: "
-                        + shortened(reason);
-                for (String recipient : recipients) {
-                    notificationRepository.create(conn, new Notification(recipient, "Listing Removed", message, "Listing"));
-                }
+                notifyListingRemoved(conn, sellerUsername, existing.getTitle(),
+                        shortened(removalReason), affectedDeals);
                 conn.commit();
                 return true;
             } catch (SQLException | RuntimeException failure) {
@@ -330,6 +327,28 @@ public class ListingService {
         }
     }
 
+    /**
+     * Inserts the seller and distinct affected-buyer notifications using the removal
+     * transaction's connection; a failure rolls the whole removal back.
+     */
+    private void notifyListingRemoved(Connection conn, String sellerUsername, String listingTitle,
+                                      String reason, List<Deal> affectedDeals) throws SQLException {
+        notificationRepository.create(conn, new Notification(sellerUsername, "Listing Removed",
+                "Your listing '" + listingTitle + "' was removed by an administrator. Reason: "
+                        + reason, "Listing"));
+        Set<String> buyers = new java.util.LinkedHashSet<>();
+        for (Deal deal : affectedDeals) {
+            String buyer = deal.getBuyerUsername();
+            if (buyer != null && !buyer.isBlank() && !buyer.equalsIgnoreCase(sellerUsername)) {
+                buyers.add(buyer);
+            }
+        }
+        for (String buyer : buyers) {
+            notificationRepository.create(conn, new Notification(buyer, "Listing Removed",
+                    "The listing '" + listingTitle + "' you made an offer on was removed by an administrator."
+                            + " Reason: " + reason, "Listing"));
+        }
+    }
     private void notifyListingEditedByAdmin(Connection conn, String sellerUsername, String oldListingTitle)
             throws SQLException {
         notificationRepository.create(conn, new Notification(sellerUsername, "Listing Edited",
