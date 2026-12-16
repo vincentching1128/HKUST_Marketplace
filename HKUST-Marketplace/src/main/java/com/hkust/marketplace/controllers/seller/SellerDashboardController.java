@@ -869,15 +869,18 @@ public class SellerDashboardController {
             return;
         }
 
-        VBox form = new VBox(12);
+        VBox form = new VBox(14);
         form.setMaxWidth(420);
         form.getStyleClass().add("card");
-        form.setPadding(new Insets(20));
-        form.getChildren().add(new Label("Edit Seller Profile") {{ getStyleClass().add("section-title"); }});
+        form.setPadding(new Insets(8));
+        form.getChildren().add(new Label("Edit your profile") {{ getStyleClass().add("section-title"); }});
 
         TextField name = new TextField(user != null ? user.getFullName() : "");
+        name.setPromptText("Full Name");
         PasswordField pass = new PasswordField();
-        pass.setPromptText("New password (optional)");
+        pass.setPromptText("New password (leave blank to keep)");
+        PasswordField confirmPass = new PasswordField();
+        confirmPass.setPromptText("Confirm new password");
         TextArea bio = new TextArea(user != null && user.getBio() != null ? user.getBio() : "");
         bio.setPrefRowCount(3);
         ComboBox<String> meetup = new ComboBox<>(FXCollections.observableArrayList(MarketplaceOptions.HKUST_LOCATIONS));
@@ -887,7 +890,7 @@ public class SellerDashboardController {
         meetup.setMaxWidth(Double.MAX_VALUE);
 
         Button save = new Button("Save Changes");
-        save.getStyleClass().add("btn-gold");
+        save.getStyleClass().add("btn-primary");
         save.setOnAction(e -> {
             String fullname = name.getText().trim();
             String bioInfo = bio.getText().trim();
@@ -913,6 +916,10 @@ public class SellerDashboardController {
                 return;
             }
             // Keep edits separate until the database confirms the save.
+            if (!pass.getText().equals(confirmPass.getText())) {
+                new Alert(Alert.AlertType.WARNING, "Passwords do not match.").showAndWait();
+                return;
+            }
             User profileUpdate = new User();
             profileUpdate.setUsername(user.getUsername());
             profileUpdate.setFullName(fullname);
@@ -934,6 +941,7 @@ public class SellerDashboardController {
                     sessionUser.setPasswordHash(profileUpdate.getPasswordHash());
                 }
                 pass.clear();
+                confirmPass.clear();
                 welcomeLabel.setText("Hello, " + sessionUser.getFullName());
                 notifyAccountChange("Seller Profile Updated",
                         "@" + sessionUser.getUsername() + " updated their seller profile.");
@@ -948,6 +956,7 @@ public class SellerDashboardController {
         form.getChildren().addAll(
                 new Label("Full Name"), name,
                 new Label("New Password"), pass,
+                new Label("Confirm Password"), confirmPass,
                 new Label("Bio"), bio,
                 new Label("Preferred Meet-up"), meetup,
                 save);

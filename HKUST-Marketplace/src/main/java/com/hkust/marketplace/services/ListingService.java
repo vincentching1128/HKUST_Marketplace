@@ -181,18 +181,10 @@ public class ListingService {
      *
      * <p>The admin account must be active in the database, the listing must pass the
      * normal validation, and the target seller must be an active seller. The listing is
-     * owned by the seller and starts in Pending Review; all active admins except the
-     * acting admin are then notified.
-     *
-     * @param admin the acting administrator; its stored role and active flag are checked
-     * @param sellerUsername the username of the seller who will own the listing
-     * @param listing the listing values to create
-     * @throws IllegalArgumentException if the admin is not an active admin, the listing is
-     *     invalid, or the seller is missing or not an active seller
-     * @throws SQLException if the listing insert or the subsequent admin notifications fail
+     * owned by the seller and goes live immediately.
      */
     public void createListingAsAdmin(User admin, String sellerUsername, Listing listing) throws SQLException {
-        User currentAdmin = requireActiveAdmin(admin);
+        requireActiveAdmin(admin);
         validateListing(listing);
         User seller = sellerUsername == null || sellerUsername.isBlank()
                 ? null : userRepository.findByUsername(sellerUsername);
@@ -203,40 +195,15 @@ public class ListingService {
         listing.setId(UUID.randomUUID().toString());
         listing.setSellerUsername(seller.getUsername());
         listing.setSellerFullName(seller.getFullName());
-        listing.setStatus(ListingStatus.PENDING_REVIEW);
+        listing.setStatus(ListingStatus.LIVE);
         listing.setPostedAt(LocalDateTime.now());
-        listing.setReviewedAt(null);
+        listing.setReviewedAt(listing.getPostedAt());
         listing.setRejectionReason(null);
         listing.setViewCount(0);
         listingRepository.create(listing);
-        notifyAdminsOfPendingListing(listing.getTitle(), seller.getUsername(), currentAdmin.getUsername(),
-                "Listing Created by Admin");
     }
 
-    /**
-     * Edits any listing's content as an administrator and returns it to Pending Review.
-     *
-     * <p>The acting admin must be active. Inside one transaction the owned listing is
-     * locked and re-checked against the supplied seller. Only Pending Review, Live, and
-     * Rejected listings may be edited; Reserved, Sold, Lent, Given, and Removed listings
-     * are rejected before any deal or content write. All open proposals are then loaded.
-     * An accepted deal blocks the edit; every non-accepted open proposal is cancelled with
-     * an optimistic-version check and its buyer is notified. The content is then updated,
-     * the listing status becomes Pending Review with its previous review result cleared,
-     * and the seller is notified using the pre-edit title. Any failure rolls the whole
-     * transaction back.
-     *
-     * @param admin the acting administrator
-     * @param sellerUsername the seller who must own the listing
-     * @param id the listing identifier
-     * @param changes the replacement content and photo set
-     * @throws IllegalArgumentException if the admin is not active, an identifier is
-     *     missing, the listing is missing or owned by another seller, its status is not
-     *     Pending Review, Live, or Rejected, an accepted deal exists, or a proposal changed
-     *     concurrently
-     * @throws SQLException if any database read or write fails; the transaction is
-     *     rolled back
-     */
+    /** Publish admin edits immediately, preserving deal status and cancelling only unconfirmed offers. */
     public void updateListingAsAdmin(User admin, String sellerUsername, String id, Listing changes) throws SQLException {
         requireActiveAdmin(admin);
         if (id == null || id.isBlank()) throw new IllegalArgumentException("A listing ID is required.");
@@ -252,13 +219,14 @@ public class ListingService {
                 if (existing == null) {
                     throw new IllegalArgumentException("Listing not found or no longer owned by this seller.");
                 }
-                checkCanChange(existing);
-                //locks/loads the open proposals; an accepted deal blocks the edit (seller rule)
-                List<Deal> affectedDeals = deals.findAffectedDeals(conn, id);
-                requireNoAcceptedDeals(affectedDeals);
-                //mirror the seller edit: cancel open proposals and tell each buyer
+                List<Deal> affectedDeals = deals.findAdminAffectedDeals(conn, id);
+                Set<String> confirmedBuyers = new java.util.LinkedHashSet<>();
                 LocalDateTime now = LocalDateTime.now();
                 for (Deal deal : affectedDeals) {
+                    if (deal.getStatus() != DealStatus.PENDING && deal.getStatus() != DealStatus.COUNTERED) {
+                        confirmedBuyers.add(deal.getBuyerUsername());
+                        continue;
+                    }
                     if (!deals.updateStatus(conn, deal.getId(), deal.getStatus(), deal.getRowVersion(),
                             DealStatus.CANCELLED, now)) {
                         throw new IllegalArgumentException("A proposal changed. Reload and try again.");
@@ -268,12 +236,17 @@ public class ListingService {
                             "An administrator edited listing '" + existing.getTitle()
                                     + "'. Your proposal was cancelled.", "Listing"));
                 }
+                for (String buyer : confirmedBuyers) {
+                    notificationRepository.create(conn, new Notification(buyer, "Listing Changed",
+                            "An administrator edited listing '" + existing.getTitle() + "'. Your deal is unchanged.",
+                            "Listing"));
+                }
                 if (!listingRepository.updateAsAdmin(conn, id, changes)) {
                     throw new IllegalArgumentException("Listing not found.");
                 }
                 //same pattern as the buyer offer flow: notify inside the same transaction.
                 //Use the title the seller/buyer knew before the edit, so the item is identifiable.
-                notifyListingEditedbyAdmin(conn, sellerUsername, existing.getTitle());
+                notifyListingEditedByAdmin(conn, sellerUsername, existing.getTitle());
                 conn.commit();
             } catch (SQLException | RuntimeException failure) {
                 try { conn.rollback(); } catch (SQLException rollbackFailure) { failure.addSuppressed(rollbackFailure); }
@@ -288,8 +261,7 @@ public class ListingService {
      * <p>The acting account must be an active admin, and the reason and identifiers must be
      * non-blank. Inside one transaction the owned listing is locked; when no matching
      * non-removed listing exists the transaction rolls back and this method returns
-     * {@code false}. Every open proposal ({@code PENDING}, {@code COUNTERED}, or
-     * {@code ACCEPTED}) is locked and cancelled with an optimistic-version check; terminal
+     * {@code false}. Unconfirmed proposals are cancelled with an optimistic-version check. Confirmed
      * deals and their history are untouched. The listing is then marked Removed with the
      * trimmed reason. The seller and each distinct affected buyer receive a
      * {@code "Listing Removed"} notification inside the same transaction, so deal
@@ -329,9 +301,12 @@ public class ListingService {
                     conn.rollback();
                     return false;
                 }
-                List<Deal> affectedDeals = deals.findAffectedDeals(conn, listingId);
+                List<Deal> affectedDeals = deals.findAdminAffectedDeals(conn, listingId);
                 LocalDateTime now = LocalDateTime.now();
                 for (Deal deal : affectedDeals) {
+                    if (deal.getStatus() != DealStatus.PENDING && deal.getStatus() != DealStatus.COUNTERED) {
+                        continue;
+                    }
                     if (!deals.updateStatus(conn, deal.getId(), deal.getStatus(),
                             deal.getRowVersion(), DealStatus.CANCELLED, now)) {
                         throw new IllegalArgumentException("A proposal changed. Reload and try again.");
@@ -374,10 +349,10 @@ public class ListingService {
                             + " Reason: " + reason, "Listing"));
         }
     }
-    private void notifyListingEditedbyAdmin(Connection conn, String sellerUsername, String oldListingTitle)
+    private void notifyListingEditedByAdmin(Connection conn, String sellerUsername, String oldListingTitle)
             throws SQLException {
         notificationRepository.create(conn, new Notification(sellerUsername, "Listing Edited",
-                "Your listing '" + oldListingTitle + "' was edited by an administrator and is awaiting review.",
+                "Your listing '" + oldListingTitle + "' was edited by an administrator.",
                 "Listing"));
     }
 
@@ -631,7 +606,7 @@ public class ListingService {
     public void checkCanChange(Listing listing) {
         if (!Set.of(ListingStatus.PENDING_REVIEW, ListingStatus.LIVE, ListingStatus.REJECTED)
                 .contains(listing.getStatus())) {
-            throw new IllegalArgumentException("Reserved, completed, or removed listings cannot be edited or deleted.");
+            throw new IllegalArgumentException("Sellers can only change live, pending review, or rejected listings.");
         }
     }
 

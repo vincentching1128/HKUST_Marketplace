@@ -1091,12 +1091,11 @@ public class AdminPortalTest {
          * Content: Admin creates a listing on behalf of an active seller; rejects inactive sellers and buyers.
          * Steps:
          *   1. testAdmin creates a LEND listing on behalf of testSeller1.
-         *   2. Verify owner is testSeller1, status is PENDING_REVIEW, and other active admin (testAdmin2)
-         *      is notified while acting admin (testAdmin) is excluded.
+         *   2. Verify owner is testSeller1, status is LIVE, and no admin receives a review request.
          *   3. Attempt creation for deactivated testSeller2 and for testBuyer1 -> IllegalArgumentException.
          */
         @Test
-        @DisplayName("TC-LST-01: Admin creates listing on behalf of active seller and notifies other admins")
+        @DisplayName("TC-LST-01: Admin creates listing on behalf of active seller and publishes immediately")
         void adminCreatesListingOnBehalfOfActiveSeller() throws SQLException {
             Listing toCreate = buildListingModel(prefix + "Admin Created Chair", ListingType.LEND,
                     null, 2, LendingUnit.WEEKS, List.of());
@@ -1107,12 +1106,12 @@ public class AdminPortalTest {
             Listing saved = listingRepository.findByIdAndSeller(toCreate.getId(), testSeller1.getUsername());
             assertNotNull(saved);
             assertEquals(testSeller1.getUsername(), saved.getSellerUsername());
-            assertEquals(ListingStatus.PENDING_REVIEW, saved.getStatus());
+            assertEquals(ListingStatus.LIVE, saved.getStatus());
             assertEquals(2, saved.getLendingDuration());
             assertEquals(LendingUnit.WEEKS, saved.getLendingUnit());
 
             assertTrue(notificationRepository.findByRecipient(testAdmin2.getUsername(), false).stream()
-                    .anyMatch(n -> "Listing Created by Admin".equals(n.getTitle())
+                    .noneMatch(n -> "Listing Created by Admin".equals(n.getTitle())
                             && n.getMessage().contains(prefix + "Admin Created Chair")));
             assertTrue(notificationRepository.findByRecipient(testAdmin.getUsername(), false).stream()
                     .noneMatch(n -> "Listing Created by Admin".equals(n.getTitle())
@@ -1160,13 +1159,13 @@ public class AdminPortalTest {
 
         /**
          * Test Case: TC-LST-03
-         * Content: Admin editing a live listing resets it to PENDING_REVIEW, cancels open proposals,
+         * Content: Admin editing a live listing resets it to LIVE, cancels open proposals,
          *          and notifies both buyers and seller referencing the pre-edit listing title.
          * Steps:
          *   1. Approve "Old Bike" to LIVE; testBuyer1 makes a PENDING offer.
          *   2. testAdmin edits the listing to "Refurbished Bike".
          * Expected Result:
-         *   - Title updated, status reset to PENDING_REVIEW, reviewedAt cleared.
+         *   - Title updated, status remains LIVE, reviewedAt recorded.
          *   - testBuyer1's deal becomes CANCELLED.
          *   - testBuyer1 receives "Listing Changed" and testSeller1 receives "Listing Edited",
          *     both referencing "Old Bike" (the pre-edit title).
@@ -1187,8 +1186,8 @@ public class AdminPortalTest {
 
             Listing updated = listingRepository.findByIdAndSeller(listing.getId(), testSeller1.getUsername());
             assertEquals(newTitle, updated.getTitle());
-            assertEquals(ListingStatus.PENDING_REVIEW, updated.getStatus());
-            assertNull(updated.getReviewedAt());
+            assertEquals(ListingStatus.LIVE, updated.getStatus());
+            assertNotNull(updated.getReviewedAt());
 
             assertEquals(DealStatus.CANCELLED, dealRepository.findById(pendingDeal.getId()).orElseThrow().getStatus());
 
@@ -1203,16 +1202,11 @@ public class AdminPortalTest {
 
         /**
          * Test Case: TC-LST-04
-         * Content: Admin edit is blocked when an ACCEPTED deal exists on the listing.
-         * Steps:
-         *   1. Create LIVE listing, create deal, accept deal.
-         *   2. Attempt listingService.updateListingAsAdmin(...).
-         * Expected Result:
-         *   - Throws IllegalArgumentException; listing title remains unchanged.
+         * Admin edits preserve accepted deals and notify the buyer.
          */
         @Test
-        @DisplayName("TC-LST-04: Admin edit is blocked when listing has an ACCEPTED deal")
-        void adminEditBlockedByAcceptedDeal() throws SQLException {
+        @DisplayName("TC-LST-04: Admin edits preserve accepted deals")
+        void adminEditPreservesAcceptedDeal() throws SQLException {
             Listing listing = createSellerListing(testSeller1, prefix + "Locked Item", ListingType.SELL,
                     300.00, null, null, List.of());
             approveListing(listing);
@@ -1220,12 +1214,13 @@ public class AdminPortalTest {
             Deal deal = createDeal(testBuyer1, listing, 290.00, null, null);
             transitionDeal(deal.getId(), DealStatus.PENDING, 1L, DealStatus.ACCEPTED, deal.getCreatedAt().plusSeconds(1));
 
-            Listing changes = buildListingModel(prefix + "Should Not Save", ListingType.SELL, 250.00, null, null, List.of());
-            assertThrows(IllegalArgumentException.class, () ->
-                    listingService.updateListingAsAdmin(testAdmin, testSeller1.getUsername(), listing.getId(), changes));
-
-            assertEquals(prefix + "Locked Item",
+            Listing changes = buildListingModel(prefix + "Edited Item", ListingType.SELL, 250.00, null, null, List.of());
+            listingService.updateListingAsAdmin(testAdmin, testSeller1.getUsername(), listing.getId(), changes);
+            assertEquals(changes.getTitle(),
                     listingRepository.findByIdAndSeller(listing.getId(), testSeller1.getUsername()).getTitle());
+            assertEquals(DealStatus.ACCEPTED, dealRepository.findById(deal.getId()).orElseThrow().getStatus());
+            assertTrue(notificationRepository.findByRecipient(testBuyer1.getUsername(), false).stream()
+                    .anyMatch(n -> "Listing Changed".equals(n.getTitle()) && n.getMessage().contains("Locked Item")));
         }
 
         /**
@@ -1318,16 +1313,11 @@ public class AdminPortalTest {
 
         /**
          * Test Case: TC-LST-12
-         * Content: Admin edits are limited to PENDING_REVIEW, LIVE, and REJECTED listings.
-         * Steps:
-         *   1. Put approved listings into RESERVED, SOLD, LENT, GIVEN, and REMOVED states.
-         *   2. Attempt an admin content edit for each.
-         * Expected Result:
-         *   - Every attempt throws IllegalArgumentException and leaves the listing unchanged.
+         * Admin edits preserve transaction status and cannot revive removed listings.
          */
         @Test
-        @DisplayName("TC-LST-12: Admin edit rejects non-editable listing statuses")
-        void adminEditRejectsNonEditableStatuses() throws SQLException {
+        @DisplayName("TC-LST-12: Admin edits preserve reserved and completed listing statuses")
+        void adminEditPreservesTransactionStatuses() throws SQLException {
             for (ListingStatus status : List.of(ListingStatus.RESERVED, ListingStatus.SOLD,
                     ListingStatus.LENT, ListingStatus.GIVEN)) {
                 String title = prefix + "Locked" + status;
@@ -1342,14 +1332,13 @@ public class AdminPortalTest {
                     stmt.executeUpdate();
                 }
 
-                Listing changes = buildListingModel(prefix + "ShouldNotSave", ListingType.SELL,
+                Listing changes = buildListingModel(prefix + "Edited", ListingType.SELL,
                         110.00, null, null, List.of());
-                assertThrows(IllegalArgumentException.class, () ->
-                        listingService.updateListingAsAdmin(testAdmin, testSeller1.getUsername(),
-                                listing.getId(), changes));
+                listingService.updateListingAsAdmin(testAdmin, testSeller1.getUsername(),
+                        listing.getId(), changes);
                 assertEquals(status.name(),
                         queryStringColumn("SELECT listingStatus FROM listings WHERE id = ?", listing.getId()));
-                assertEquals(title,
+                assertEquals(changes.getTitle(),
                         queryStringColumn("SELECT itemName FROM listings WHERE id = ?", listing.getId()));
             }
 
@@ -1772,7 +1761,7 @@ public class AdminPortalTest {
             listingService.createListingAsAdmin(testAdmin, testSeller1.getUsername(), sell);
             createdListingIds.add(sell.getId());
             Listing sellLoaded = listingRepository.findByIdAndSeller(sell.getId(), testSeller1.getUsername());
-            assertEquals(ListingStatus.PENDING_REVIEW, sellLoaded.getStatus());
+            assertEquals(ListingStatus.LIVE, sellLoaded.getStatus());
             assertEquals(12.34, sellLoaded.getPrice(), 0.001);
 
             Listing giveaway = buildListingModel(prefix + "AdminGiveaway", ListingType.GIVEAWAY,
@@ -1868,8 +1857,8 @@ public class AdminPortalTest {
          *          history, chat messages and reports, and notifies only affected open-deal buyers.
          */
         @Test
-        @DisplayName("TC-LST-10: atomic removal cancels open deals and preserves terminal history")
-        void adminRemovalCancelsOpenDealsAndPreservesHistory() throws SQLException {
+        @DisplayName("TC-LST-10: soft removal preserves deals/chat/report and notifies active and completed buyers")
+        void adminRemovalPreservesHistoryAndNotifiesAffectedBuyers() throws SQLException {
             Listing target = approvedListing("RemoveTarget");
             Deal countered = createDeal(testBuyer1, target, 90.00, null, null);
             counterDeal(countered);
@@ -1893,9 +1882,9 @@ public class AdminPortalTest {
             assertFalse(liveIds(testBuyer1).contains(target.getId()));
             assertNull(listingRepository.findByIdAndSeller(target.getId(), testSeller1.getUsername()));
             assertEquals("REMOVED", queryStringColumn("SELECT listingStatus FROM listings WHERE id = ?", target.getId()));
-            // Atomic removal cancels every open deal but preserves terminal history.
+            // Removal cancels unconfirmed offers and preserves confirmed deals.
             assertEquals(DealStatus.CANCELLED, dealAfterDeletion(countered));
-            assertEquals(DealStatus.CANCELLED, dealAfterDeletion(accepted));
+            assertEquals(DealStatus.ACCEPTED, dealAfterDeletion(accepted));
             assertEquals(DealStatus.COMPLETED, dealAfterDeletion(completed));
             try (Connection conn = DatabaseManager.getConnection()) {
                 assertEquals(1, chatRepository.findMessages(conn, thread.id(), null).size());
@@ -1905,7 +1894,7 @@ public class AdminPortalTest {
                     .anyMatch(n -> "Listing Removed".equals(n.getTitle())
                             && n.getMessage().contains(target.getTitle())));
             assertTrue(notificationRepository.findByRecipient(testBuyer2.getUsername(), true).stream()
-                    .noneMatch(n -> "Listing Removed".equals(n.getTitle())));
+                    .anyMatch(n -> "Listing Removed".equals(n.getTitle()) && n.getMessage().contains(target.getTitle())));
             assertTrue(notificationRepository.findByRecipient(testBuyer1.getUsername(), true).stream()
                     .noneMatch(n -> "Listing Removed".equals(n.getTitle())
                             && n.getMessage().contains(other.getTitle())));

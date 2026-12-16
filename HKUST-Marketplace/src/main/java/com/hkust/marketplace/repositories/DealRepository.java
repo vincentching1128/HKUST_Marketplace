@@ -217,6 +217,15 @@ public class DealRepository {
      * @throws SQLException when the queries fail
      */
     public List<Deal> findAffectedDeals(Connection connection, String listingId) throws SQLException {
+        return lockListingDeals(connection, listingId, OPEN_STATUSES);
+    }
+
+    /** Includes confirmed and historical buyers for admin change notifications. */
+    public List<Deal> findAdminAffectedDeals(Connection connection, String listingId) throws SQLException {
+        return lockListingDeals(connection, listingId, "('PENDING','COUNTERED','ACCEPTED','COMPLETED','RETURNED')");
+    }
+
+    private List<Deal> lockListingDeals(Connection connection, String listingId, String statuses) throws SQLException {
         requireTransaction(connection);
         requireIdentifier(listingId, "Listing ID");
         try (PreparedStatement statement = connection.prepareStatement(
@@ -227,7 +236,7 @@ public class DealRepository {
             }
         }
         List<Deal> affected = new ArrayList<>();
-        String sql = SELECT_DEALS + "WHERE d.listing_id = ? AND d.status IN " + OPEN_STATUSES
+        String sql = SELECT_DEALS + "WHERE d.listing_id = ? AND d.status IN " + statuses
                 + " AND d.deleted < 2" + NEWEST_FIRST + " FOR UPDATE";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, listingId);

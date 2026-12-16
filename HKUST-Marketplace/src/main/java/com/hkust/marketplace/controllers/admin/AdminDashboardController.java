@@ -384,7 +384,7 @@ public class AdminDashboardController {
         showAdminListingForm(null);
     }
 
-    //Admin edits any listing; saving returns it to Pending Review.
+    //Admin edits any listing; confirmed deals keep their status.
     private void editListing(Listing target) {
         showAdminListingForm(target);
     }
@@ -621,7 +621,7 @@ public class AdminDashboardController {
             }
             if (editing) {
                 Alert confirmation = new Alert(Alert.AlertType.CONFIRMATION,
-                        "Save changes to '" + existing.getTitle() + "'? The listing will return to Pending Review.",
+                        "Save changes to '" + existing.getTitle() + "'? Changes take effect immediately. Unconfirmed offers will be cancelled.",
                         ButtonType.OK, ButtonType.CANCEL);
                 confirmation.getDialogPane().setMinHeight(Region.USE_PREF_SIZE);
                 if (confirmation.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
@@ -643,7 +643,7 @@ public class AdminDashboardController {
                 submitBtn.setDisable(false);
             }
             new Alert(Alert.AlertType.INFORMATION,
-                    editing ? "Listing updated. Status: Pending Review." : "Listing created. Status: Pending Review.").showAndWait();
+                    editing ? "Listing updated." : "Listing created. Status: Live.").showAndWait();
             showAllListings();
         });
 
@@ -1400,20 +1400,23 @@ public class AdminDashboardController {
             SceneManager.showAdminLogin();
             return;
         }
-        VBox form = new VBox(12);
-        form.setMaxWidth(400);
+        VBox form = new VBox(14);
+        form.setMaxWidth(420);
         form.getStyleClass().add("card");
-        form.setPadding(new Insets(20));
-        Label titleLbl = new Label("Admin Profile");
+        form.setPadding(new Insets(8));
+        Label titleLbl = new Label("Edit your profile");
         titleLbl.getStyleClass().add("section-title");
         form.getChildren().add(titleLbl);
 
         TextField name = new TextField(user.getFullName());
+        name.setPromptText("Full Name");
         PasswordField pass = new PasswordField();
-        pass.setPromptText("New password (optional)");
+        pass.setPromptText("New password (leave blank to keep)");
+        PasswordField confirmPass = new PasswordField();
+        confirmPass.setPromptText("Confirm new password");
 
-        Button save = new Button("Save");
-        save.getStyleClass().add("btn-success");
+        Button save = new Button("Save Changes");
+        save.getStyleClass().add("btn-primary");
 
         save.setOnAction(e -> {
 
@@ -1424,6 +1427,10 @@ public class AdminDashboardController {
             }
             if (fullname.codePointCount(0, fullname.length()) > 100) {
                 new Alert(Alert.AlertType.WARNING, "Full Name must be at most 100 characters.").showAndWait();
+                return;
+            }
+            if (!pass.getText().equals(confirmPass.getText())) {
+                new Alert(Alert.AlertType.WARNING, "Passwords do not match.").showAndWait();
                 return;
             }
             User profileUpdate = new User();
@@ -1443,6 +1450,7 @@ public class AdminDashboardController {
                     sessionUser.setPasswordHash(profileUpdate.getPasswordHash());
                 }
                 pass.clear();
+                confirmPass.clear();
                 welcomeLabel.setText("Admin: " + fullname);
                 notifyAccountChange("Admin Profile Updated",
                         actingAdmin() + " updated their admin profile.");
@@ -1454,7 +1462,8 @@ public class AdminDashboardController {
             }
 
         });
-        form.getChildren().addAll(new Label("Full Name"), name, new Label("New Password"), pass, save);
+        form.getChildren().addAll(new Label("Full Name"), name, new Label("New Password"), pass,
+                new Label("Confirm Password"), confirmPass, save);
         contentPane.getChildren().add(form);
     }
 

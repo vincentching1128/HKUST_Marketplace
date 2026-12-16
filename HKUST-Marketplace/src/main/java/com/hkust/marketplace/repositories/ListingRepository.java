@@ -79,7 +79,7 @@ public class ListingRepository {
 
     /**
      * Save a new listing and its 0-6 images together.
-     * The service supplies the ID, seller, validated fields, and Pending Review status.
+     * The service supplies the ID, seller, validated fields, and initial status.
      * Both tables are rolled back if saving fails.
      *
      * <p>The connection and transaction are owned by this method; the listing row and its photo
@@ -88,7 +88,7 @@ public class ListingRepository {
      * @param listing the listing to insert; its ID, seller, type and status must already be set
      *        and its photos are stored in order
      * @throws IllegalArgumentException when the ID is missing, the type is null or the status is
-     *         not {@link ListingStatus#PENDING_REVIEW}, the condition is unknown, there are more
+     *         neither pending nor live, the condition is unknown, there are more
      *         than six photos, a photo is empty or larger than 16 MiB, or the type-specific
      *         price/lending fields are invalid
      * @throws SQLException when the insert fails; the transaction is rolled back
@@ -98,9 +98,10 @@ public class ListingRepository {
         if (listing == null || listing.getId() == null || listing.getId().isBlank()) {
             throw new IllegalArgumentException("A listing ID is required before saving.");
         }
-        //new listings must wait for admin review
-        if (listing.getType() == null || listing.getStatus() != ListingStatus.PENDING_REVIEW) {
-            throw new IllegalArgumentException("A new listing needs a type and Pending Review status.");
+        // Seller submissions wait for review. Admin submissions are already approved.
+        if (listing.getType() == null || (listing.getStatus() != ListingStatus.PENDING_REVIEW
+                && listing.getStatus() != ListingStatus.LIVE)) {
+            throw new IllegalArgumentException("A new listing needs a type and a pending or live status.");
         }
         //convert the form's condition text to the enum value stored in SQL
         String condition = switch (listing.getCondition() == null ? "" : listing.getCondition()) {
@@ -598,8 +599,7 @@ public class ListingRepository {
 
     /**
      * Admin content edit: updates every listing field and replaces the photo set.
-     * Unlike the seller path it accepts any current status, and the listing is sent
-     * back to Pending Review with its previous review result cleared.
+     * Publishes pending or rejected listings and preserves transaction statuses.
      *
      * <p>Opens and commits its own transaction on a new connection; {@code row_version} is
      * incremented.
@@ -643,9 +643,11 @@ public class ListingRepository {
         String sql = """
                 UPDATE listings SET itemName = ?, category = ?, listingType = ?, price = ?,
                     description = ?, item_condition = ?, lending_duration = ?, lending_unit = ?,
-                    meetup_location = ?, listingStatus = 'PENDING_REVIEW',
-                    reviewed_at = NULL, rejection_reason = NULL, row_version = row_version + 1
-                WHERE id = ?
+                    meetup_location = ?,
+                    listingStatus = CASE WHEN listingStatus IN ('PENDING_REVIEW', 'REJECTED')
+                                         THEN 'LIVE' ELSE listingStatus END,
+                    reviewed_at = CURRENT_TIMESTAMP, rejection_reason = NULL, row_version = row_version + 1
+                WHERE id = ? AND listingStatus <> 'REMOVED'
                 """;
         try (PreparedStatement stmt = conn.prepareStatement(sql)) {
             stmt.setString(1, listing.getTitle());
